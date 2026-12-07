@@ -8,13 +8,16 @@ Minimal personal Telegram bot for SMS Gateway.
 - Safe for public GitHub (secrets only via env)
 """
 
+import html
 import json
 import logging
+import re
 import os
 import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from collections import namedtuple
 from typing import Dict, List, Optional, Tuple
 
 import telebot
@@ -54,66 +57,76 @@ log = logging.getLogger("sms-bot")
 
 # ---------------------------------------------------------------------------
 # Routes
+# Номер маршрута = позиция в списке (1, 2, 3 …). Новые маршруты добавляй
+# В КОНЕЦ списка — тогда номера старых не сдвигаются и привычные "12" не ломаются.
+# Поля: MCC, MNC, страна, оператор, сервис (svc), код страны API, заметка.
 # ---------------------------------------------------------------------------
-ROUTES: List[Tuple[str, str, str, str, str]] = [
-    ("Russia", "MTS", "drp", "0", ""),
-    ("Russia", "Megafon", "oth", "0", ""),
-    ("Russia", "Yota", "mt", "0", ""),
-    ("Kyrgyzstan", "Nurtelecom", "oth", "11", "Wildberries, Telegram, Apple"),
-    ("Kyrgyzstan", "Skymobile", "sdek", "11", ""),
-    ("Tajikistan", "Tcell", "oth", "143", ""),
-    ("Kazakhstan", "Tele2", "oth", "2", "Letoile запрет, любой RU-сервис не более 20 в час"),
-    ("Uzbekistan", "UMS", "oth", "40", "Amazon, Telegram"),
-    ("Ukraine", "3Mob + Intertelecom", "oth", "1", "Amazon, Telegram"),
-    ("Pakistan", "Telenor", "oth", "66", "Amazon, Telegram"),
-    ("Pakistan", "Ufone", "am", "66", "Amazon, Telegram"),
-    ("Pakistan", "Jazz", "aor", "66", "Amazon, Telegram"),
-    ("Honduras", "Tigo", "oth", "88", "Amazon, Telegram"),
-    ("Bangladesh", "Grameenphone", "fb", "60", "Amazon, Telegram"),
-    ("Bangladesh", "Banglalink", "am", "60", "Amazon, Telegram"),
-    ("Bangladesh", "Robi", "oth", "60", "Amazon, Telegram"),
-    ("Tanzania", "Halotel", "oth", "9", "Amazon, Telegram"),
-    ("Mexico", "Telefonica + AT&T + Altan", "oth", "54", "Amazon, Telegram"),
-    ("Philippines", "Globe", "oth", "4", "Amazon, Telegram"),
-    ("Mauritania", "Moov", "oth", "114", "Amazon, Telegram"),
-    ("Bulgaria", "A1", "oth", "83", "Amazon, Telegram"),
-    ("Serbia", "A1", "oth", "29", "Amazon, Telegram"),
-    ("Israel", "Telzar", "oth", "13", "Amazon, Telegram"),
-    ("Venezuela", "Telefonica", "who", "70", "Amazon, Telegram"),
-    ("Azerbaijan", "Azerphone + Bakcell + Azercell", "who", "35", "Amazon, Telegram"),
-    ("Ethiopia", "Safaricom", "who", "71", "Amazon, Telegram"),
-    ("Indonesia", "XL + Indosat + Telkomsel + Hutchison", "who", "6", "Amazon, Telegram"),
-    ("Belarus", "A1 + BeST + MTS", "who", "51", "Amazon, Telegram"),
-    ("Ukraine", "Vodafone + Kyivstar + Lifecell", "who", "1", "Amazon, Telegram"),
-    ("Pakistan", "SCO + ZONG", "who", "66", "Amazon, Telegram"),
-    ("Kenya", "Safaricom", "who", "8", "Amazon, Telegram"),
-    ("Armenia", "Vivacell + Orange", "who", "148", "Amazon, Telegram"),
-    ("Georgia", "Magticom + Silknet + VEON", "who", "128", "Amazon, Telegram"),
-    ("Niger", "Telecel", "who", "139", "Amazon, Telegram"),
-    ("Uzbekistan", "Ucell + Uzmobile + Humans", "who", "40", "Amazon, Telegram"),
-    ("Philippines", "Dito + Smart", "who", "4", "Amazon, Telegram"),
-    ("Kazakhstan", "Kcell + Altel + Tele2", "who", "2", "Amazon, Telegram"),
-    ("Nigeria", "Airtel", "who", "19", "Amazon, Telegram"),
-    ("Egypt", "Vodafone", "who", "21", "Amazon, Telegram"),
-    ("Slovenia", "Telemach", "who", "59", "Amazon, Telegram"),
-    ("United Arab Emirates", "Etisalat", "who", "95", "Amazon, Telegram"),
-    ("Malaysia", "Maxis", "who", "7", "Amazon, Telegram"),
-    ("Ghana", "MTN", "who", "38", "Amazon, Telegram"),
-    ("Bulgaria", "Vivacom + Telenor", "who", "83", "Amazon, Telegram"),
-    ("Ghana", "Scancom + Vodafone", "who", "38", "Amazon, Telegram"),
-    ("Morocco", "MarocTelecom", "who", "37", "Amazon, Telegram"),
-    ("Kyrgyzstan", "Beeline", "who", "11", "Amazon, Telegram"),
-    ("Sudan", "Sudantel", "who", "98", "Amazon, Telegram"),
-    ("Tajikistan", "Indigo North + Indigo South (Tcell)", "who", "143", "Amazon, Telegram"),
-    ("Burundi", "Orascom", "who", "118", "Amazon, Telegram"),
-    ("Cameroon", "Camtel", "who", "41", "Amazon, Telegram"),
-    ("Laos", "BestTelecom", "who", "25", "Amazon, Telegram"),
-    ("Myanmar", "P&T + Mytel", "who", "5", "Amazon, Telegram"),
-    ("Bermuda", "Telecommunications", "who", "190", "Amazon, Telegram"),
-    ("Lebanon", "Alfa", "who", "153", "Amazon, Telegram"),
-    ("Tanzania", "MIC", "who", "9", "Amazon, Telegram"),
+A = "Amazon, Telegram"
+Route = namedtuple("Route", "id mcc mnc country op svc cc note")
+_RAW = [
+    ("250", "1", "Russia", "MTS", "drp", "0", ""),
+    ("250", "2", "Russia", "Megafon", "oth", "0", ""),
+    ("250", "11", "Russia", "Yota", "mt", "0", ""),
+    ("437", "9", "Kyrgyzstan", "Nurtelecom", "oth", "11", "Wildberries, Telegram, Apple"),
+    ("437", "1", "Kyrgyzstan", "Skymobile", "sdek", "11", ""),
+    ("436", "1", "Tajikistan", "Tcell", "oth", "143", ""),
+    ("401", "77", "Kazakhstan", "Tele2", "oth", "2", "Letoile запрет, любой RU-сервис не более 20 в час"),
+    ("434", "7", "Uzbekistan", "UMS", "oth", "40", A),
+    ("255", "7+4", "Ukraine", "3Mob + Intertelecom", "oth", "1", A),
+    ("410", "6", "Pakistan", "Telenor", "oth", "66", A),
+    ("410", "3", "Pakistan", "Ufone", "am", "66", A),
+    ("410", "1", "Pakistan", "Jazz", "aor", "66", A),
+    ("708", "2", "Honduras", "Tigo", "oth", "88", A),
+    ("470", "1", "Bangladesh", "Grameenphone", "fb", "60", A),
+    ("470", "3", "Bangladesh", "Banglalink", "am", "60", A),
+    ("470", "2", "Bangladesh", "Robi", "oth", "60", A),
+    ("640", "9", "Tanzania", "Halotel", "oth", "9", A),
+    ("334", "3", "Mexico", "Telefonica + AT&T + Altan", "oth", "54", A),
+    ("515", "2", "Philippines", "Globe", "oth", "4", A),
+    ("609", "10", "Mauritania", "Moov", "oth", "114", A),
+    ("284", "1", "Bulgaria", "A1", "oth", "83", A),
+    ("220", "5", "Serbia", "A1", "oth", "29", A),
+    ("425", "19", "Israel", "Telzar", "oth", "13", A),
+    ("414", "5", "Myanmar", "U9", "oth", "5", A),
+    ("734", "4", "Venezuela", "Telefonica", "who", "70", A),
+    ("400", "4+2+1", "Azerbaijan", "Azerphone + Bakcell + Azercell", "who", "35", A),
+    ("636", "2", "Ethiopia", "Safaricom", "who", "71", A),
+    ("510", "11+1+10+89", "Indonesia", "XL + Indosat + Telkomsel + Hutchison", "who", "6", A),
+    ("257", "1+4+2", "Belarus", "A1 + BeST + MTS", "who", "51", A),
+    ("255", "1+3+6", "Ukraine", "Vodafone + Kyivstar + Lifecell", "who", "1", A),
+    ("410", "5+4", "Pakistan", "SCO + ZONG", "who", "66", A),
+    ("639", "1", "Kenya", "Safaricom", "who", "8", A),
+    ("283", "5+10", "Armenia", "Vivacell + Orange", "who", "148", A),
+    ("282", "2+5+4", "Georgia", "Magticom + Silknet + VEON", "who", "128", A),
+    ("614", "3", "Niger", "Telecel", "who", "139", A),
+    ("434", "5+8+10", "Uzbekistan", "Ucell + Uzmobile + Humans", "who", "40", A),
+    ("515", "66+3", "Philippines", "Dito + Smart", "who", "4", A),
+    ("401", "2+7+77", "Kazakhstan", "Kcell + Altel + Tele2", "who", "2", A),
+    ("621", "20", "Nigeria", "Airtel", "who", "19", A),
+    ("602", "2", "Egypt", "Vodafone", "who", "21", A),
+    ("293", "70", "Slovenia", "Telemach", "who", "59", A),
+    ("424", "2", "United Arab Emirates", "Etisalat", "who", "95", A),
+    ("502", "12", "Malaysia", "Maxis", "who", "7", A),
+    ("620", "1", "Ghana", "MTN", "who", "38", A),
+    ("284", "3+5", "Bulgaria", "Vivacom + Telenor", "who", "83", A),
+    ("620", "1+2", "Ghana", "Scancom + Vodafone", "who", "38", A),
+    ("604", "1", "Morocco", "MarocTelecom", "who", "37", A),
+    ("437", "1", "Kyrgyzstan", "Beeline", "who", "11", A),
+    ("634", "7", "Sudan", "Sudantel", "who", "98", A),
+    ("436", "1+2", "Tajikistan", "Indigo North + Indigo South (Tcell)", "who", "143", A),
+    ("642", "82", "Burundi", "Orascom", "who", "118", A),
+    ("624", "5", "Cameroon", "Camtel", "who", "41", A),
+    ("457", "7", "Laos", "BestTelecom", "who", "25", A),
+    ("414", "9", "Myanmar", "Mytel", "who", "5", A),
+    ("350", "1", "Bermuda", "Telecommunications", "who", "190", A),
+    ("640", "2", "Tanzania", "MIC", "who", "9", A),
+    ("428", "91", "Mongolia", "Skytel", "who", "72", A),
+    ("437", "5", "Kyrgyzstan", "Megacom (Alfa)", "lf", "11", A),
+    # из старого списка бота, в таблице его нет — MCC/MNC проверь
+    ("415", "1", "Lebanon", "Alfa", "who", "153", A),
 ]
-ROUTES.sort(key=lambda r: (r[0].lower(), r[2], r[1].lower()))
+ROUTES: List[Route] = [Route(i, *r) for i, r in enumerate(_RAW, 1)]
+BY_ID: Dict[int, Route] = {r.id: r for r in ROUTES}
 
 ISO = {
     "Armenia": ("AM", "+374"), "Azerbaijan": ("AZ", "+994"), "Bangladesh": ("BD", "+880"),
@@ -123,16 +136,31 @@ ISO = {
     "Honduras": ("HN", "+504"), "Indonesia": ("ID", "+62"), "Israel": ("IL", "+972"),
     "Kazakhstan": ("KZ", "+7"), "Kenya": ("KE", "+254"), "Kyrgyzstan": ("KG", "+996"),
     "Laos": ("LA", "+856"), "Lebanon": ("LB", "+961"), "Malaysia": ("MY", "+60"),
-    "Mauritania": ("MR", "+222"), "Mexico": ("MX", "+52"), "Morocco": ("MA", "+212"),
-    "Myanmar": ("MM", "+95"), "Niger": ("NE", "+227"), "Nigeria": ("NG", "+234"),
-    "Pakistan": ("PK", "+92"), "Philippines": ("PH", "+63"), "Russia": ("RU", "+7"),
-    "Serbia": ("RS", "+381"), "Slovenia": ("SI", "+386"), "Sudan": ("SD", "+249"),
-    "Tajikistan": ("TJ", "+992"), "Tanzania": ("TZ", "+255"), "Ukraine": ("UA", "+380"),
-    "United Arab Emirates": ("AE", "+971"), "Uzbekistan": ("UZ", "+998"),
-    "Venezuela": ("VE", "+58"),
+    "Mauritania": ("MR", "+222"), "Mexico": ("MX", "+52"), "Mongolia": ("MN", "+976"),
+    "Morocco": ("MA", "+212"), "Myanmar": ("MM", "+95"), "Niger": ("NE", "+227"),
+    "Nigeria": ("NG", "+234"), "Pakistan": ("PK", "+92"), "Philippines": ("PH", "+63"),
+    "Russia": ("RU", "+7"), "Serbia": ("RS", "+381"), "Slovenia": ("SI", "+386"),
+    "Sudan": ("SD", "+249"), "Tajikistan": ("TJ", "+992"), "Tanzania": ("TZ", "+255"),
+    "Ukraine": ("UA", "+380"), "United Arab Emirates": ("AE", "+971"),
+    "Uzbekistan": ("UZ", "+998"), "Venezuela": ("VE", "+58"),
 }
 
-COUNTRIES = sorted({r[0] for r in ROUTES})
+COUNTRIES = sorted({r.country for r in ROUTES})
+
+
+def flag(country: str) -> str:
+    iso = ISO.get(country, ("", ""))[0]
+    if len(iso) != 2:
+        return ""
+    return "".join(chr(0x1F1E6 + ord(ch) - 65) for ch in iso)
+
+
+def esc(x) -> str:
+    return html.escape(str(x), quote=False)
+
+
+def rlabel(r: Route) -> str:
+    return f"{flag(r.country)} {r.country} · {r.op}"
 
 # ---------------------------------------------------------------------------
 # SSL
@@ -180,16 +208,29 @@ def error_text(status: int, data: dict) -> str:
 # ---------------------------------------------------------------------------
 # In-memory state
 # order fields:
-#   act_id, phone, country, ops, svc, started, chat_id, msg_id,
-#   stop, code (None until received), finished
+#   act_id, rid (номер маршрута), phone, country, ops, svc, started, chat_id,
+#   msg_id, stop, code (None until received), finished
 # ---------------------------------------------------------------------------
 ACTIVE: Dict[int, List[dict]] = {}
+RECENT: Dict[int, List[int]] = {}   # user_id -> последние номера маршрутов
 ACTIVE_LOCK = threading.Lock()
+MAX_BATCH = 3      # максимум номеров за один "×N"
+RECENT_N = 6
+ALL_PAGE = 20
 
 # ---------------------------------------------------------------------------
 # Bot
 # ---------------------------------------------------------------------------
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+
+BTN_COUNTRIES = "🌍 Страны"
+BTN_REPEAT = "🔁 Повтор"
+BTN_RECENT = "⭐ Недавние"
+BTN_ALL = "📋 Все номера"
+BTN_CODES = "📬 Мои коды"
+BTN_WAIT = "⏳ Ожидают"
+BTN_HELP = "ℹ️ Помощь"
+BUTTONS = {BTN_COUNTRIES, BTN_REPEAT, BTN_RECENT, BTN_ALL, BTN_CODES, BTN_WAIT, BTN_HELP}
 
 
 def is_allowed(user_id: int) -> bool:
@@ -206,27 +247,62 @@ def deny(message_or_call):
         pass
 
 
+# ---------- Query parsing ----------
+
+QTY_RE = re.compile(r"^#?(\d{1,3})\s*[x×*хХ]\s*(\d{1,2})$", re.I)
+
+
+def parse_query(text: str):
+    """'12' -> ('id', 12, 1); '12x3' -> ('id', 12, 3); иначе ('search', text, 1)."""
+    t = text.strip()
+    m = QTY_RE.match(t)
+    if m and int(m.group(1)) in BY_ID:
+        return "id", int(m.group(1)), max(1, min(int(m.group(2)), MAX_BATCH))
+    m = re.fullmatch(r"#?(\d{1,3})", t)
+    if m and int(m.group(1)) in BY_ID:
+        return "id", int(m.group(1)), 1
+    return "search", t, 1
+
+
+def find_routes(text: str) -> List[Route]:
+    """Поиск по стране, оператору, svc, ISO, MCC, MNC, коду (+7 / 996)."""
+    tokens = text.lower().replace("+", " +").split()
+    out = []
+    for r in ROUTES:
+        hay = f"{r.country} {r.op} {r.svc} {ISO.get(r.country, ('',''))[0]}".lower()
+        dial = ISO.get(r.country, ("", ""))[1].lstrip("+")
+        ok = True
+        for w in tokens:
+            if w.startswith("+") and w[1:].isdigit():
+                ok = ok and w[1:] == dial
+            elif w.isdigit():
+                ok = ok and (w == r.mcc or w in r.mnc.split("+") or w == dial)
+            else:
+                ok = ok and w in hay
+        if ok:
+            out.append(r)
+    return out
+
+
 # ---------- Keyboards ----------
 
 def main_kb() -> types.ReplyKeyboardMarkup:
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    kb.add("🌍 Номер", "📬 Мои коды")
-    kb.add("📋 Ожидают", "ℹ️ Помощь")
+    kb.add(BTN_REPEAT, BTN_RECENT)
+    kb.add(BTN_COUNTRIES, BTN_ALL)
+    kb.add(BTN_CODES, BTN_WAIT)
     return kb
 
 
 def countries_kb(page: int = 0) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
     start = page * PAGE_SIZE
-    chunk = COUNTRIES[start:start + PAGE_SIZE]
-
     buttons = []
-    for c in chunk:
-        iso = ISO.get(c, ("", ""))[0]
-        flag = f"{iso} " if iso else ""
-        buttons.append(types.InlineKeyboardButton(
-            f"{flag}{c}", callback_data=f"c:{c}"
-        ))
+    for c in COUNTRIES[start:start + PAGE_SIZE]:
+        ops = [r for r in ROUTES if r.country == c]
+        label = f"{flag(c)} {c}"
+        label = f"#{ops[0].id} {label}" if len(ops) == 1 else f"{label} ({len(ops)})"
+        buttons.append(types.InlineKeyboardButton(label, callback_data=f"c:{c}"))
     kb.add(*buttons)
 
     nav = []
@@ -236,27 +312,39 @@ def countries_kb(page: int = 0) -> types.InlineKeyboardMarkup:
         nav.append(types.InlineKeyboardButton("➡️", callback_data=f"p:{page+1}"))
     if nav:
         kb.row(*nav)
-
     return kb
 
 
-def operators_kb(country: str) -> types.InlineKeyboardMarkup:
+def routes_kb(routes: List[Route], back: bool = False) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=1)
-    ops = [r for r in ROUTES if r[0] == country]
-    for idx, (_, name, svc, code, _) in enumerate(ops):
+    for r in routes:
         kb.add(types.InlineKeyboardButton(
-            f"{name}  ({svc})",
-            callback_data=f"o:{country}:{idx}"
+            f"#{r.id} {r.op} ({r.svc})" if back else f"#{r.id} {flag(r.country)} {r.op} ({r.svc})",
+            callback_data=f"r:{r.id}",
         ))
-    kb.add(types.InlineKeyboardButton("« Назад", callback_data="p:0"))
+    if back:
+        kb.add(types.InlineKeyboardButton("« Назад", callback_data="p:0"))
     return kb
 
 
-def order_kb(act_id: str) -> types.InlineKeyboardMarkup:
+def order_kb(act_id: str, rid: int) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     kb.row(
         types.InlineKeyboardButton("🔄 Проверить", callback_data=f"check:{act_id}"),
         types.InlineKeyboardButton("❌ Стоп", callback_data=f"stop:{act_id}"),
+    )
+    kb.row(
+        types.InlineKeyboardButton(f"➕ Ещё #{rid}", callback_data=f"again:{rid}"),
+        types.InlineKeyboardButton(f"×{MAX_BATCH}", callback_data=f"x:{rid}:{MAX_BATCH}"),
+    )
+    return kb
+
+
+def again_kb(rid: int) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.row(
+        types.InlineKeyboardButton(f"➕ Ещё номер #{rid}", callback_data=f"again:{rid}"),
+        types.InlineKeyboardButton(f"×{MAX_BATCH}", callback_data=f"x:{rid}:{MAX_BATCH}"),
     )
     return kb
 
@@ -268,6 +356,18 @@ def get_orders(user_id: int) -> List[dict]:
         return list(ACTIVE.get(user_id, []))
 
 
+def find_order(user_id: int, act_id: str) -> Optional[dict]:
+    for o in get_orders(user_id):
+        if o["act_id"] == act_id:
+            return o
+    return None
+
+
+def rid_of(user_id: int, act_id: str) -> Optional[int]:
+    o = find_order(user_id, act_id)
+    return o["rid"] if o else None
+
+
 def received_orders(user_id: int) -> List[dict]:
     return [o for o in get_orders(user_id) if o.get("code")]
 
@@ -276,16 +376,27 @@ def waiting_orders(user_id: int) -> List[dict]:
     return [o for o in get_orders(user_id) if not o.get("finished") and not o.get("code")]
 
 
+def remember(user_id: int, rid: int):
+    with ACTIVE_LOCK:
+        lst = [x for x in RECENT.get(user_id, []) if x != rid]
+        RECENT[user_id] = ([rid] + lst)[:RECENT_N]
+
+
+def recent_routes(user_id: int) -> List[Route]:
+    with ACTIVE_LOCK:
+        ids = list(RECENT.get(user_id, []))
+    return [BY_ID[i] for i in ids if i in BY_ID]
+
+
 def format_received(orders: List[dict]) -> str:
     if not orders:
         return "Пока нет полученных кодов."
     lines = ["📬 <b>Полученные коды</b>\n"]
     for i, o in enumerate(reversed(orders[-20:]), 1):
-        iso = ISO.get(o["country"], ("", ""))[0]
         lines.append(
-            f"<b>{i}.</b> {iso} <code>+{o['phone']}</code>\n"
-            f"Код: <code>{o['code']}</code>\n"
-            f"{o['country']} · {o['ops']} · {o['svc']}\n"
+            f"<b>{i}.</b> {flag(o['country'])} <code>+{o['phone']}</code>\n"
+            f"Код: <code>{esc(o['code'])}</code>\n"
+            f"#{o['rid']} {esc(o['country'])} · {esc(o['ops'])} · {esc(o['svc'])}\n"
             f"<code>{o['act_id']}</code>\n"
         )
     return "\n".join(lines)
@@ -294,18 +405,59 @@ def format_received(orders: List[dict]) -> str:
 def format_waiting(orders: List[dict]) -> str:
     if not orders:
         return "Сейчас ничего не ожидается."
-    lines = ["📋 <b>Ожидают SMS</b>\n"]
+    lines = ["⏳ <b>Ожидают SMS</b>\n"]
     now = time.time()
     for i, o in enumerate(orders, 1):
         left = max(0, int(MAX_WAIT - (now - o["started"])))
-        iso = ISO.get(o["country"], ("", ""))[0]
         lines.append(
-            f"<b>{i}.</b> {iso} <code>+{o['phone']}</code>\n"
-            f"{o['country']} · {o['ops']} · {o['svc']}\n"
+            f"<b>{i}.</b> {flag(o['country'])} <code>+{o['phone']}</code>\n"
+            f"#{o['rid']} {esc(o['country'])} · {esc(o['ops'])} · {esc(o['svc'])}\n"
             f"осталось ~{left // 60}м {left % 60}с\n"
             f"<code>{o['act_id']}</code>\n"
         )
     return "\n".join(lines)
+
+
+def all_text(page: int) -> str:
+    pages = (len(ROUTES) + ALL_PAGE - 1) // ALL_PAGE
+    page = max(0, min(page, pages - 1))
+    chunk = ROUTES[page * ALL_PAGE:(page + 1) * ALL_PAGE]
+    lines = [f"📋 <b>Все номера</b> ({page + 1}/{pages})",
+             "Напиши номер (<code>12</code>) или <code>12x3</code> — закажу сразу.\n"]
+    for r in chunk:
+        lines.append(
+            f"<code>{r.id:>2}</code> {flag(r.country)} {esc(r.country)} · {esc(r.op)} "
+            f"<i>{r.mcc}/{r.mnc} · {r.svc}</i>"
+        )
+    return "\n".join(lines)
+
+
+def all_kb(page: int) -> types.InlineKeyboardMarkup:
+    pages = (len(ROUTES) + ALL_PAGE - 1) // ALL_PAGE
+    kb = types.InlineKeyboardMarkup()
+    nav = []
+    if page > 0:
+        nav.append(types.InlineKeyboardButton("⬅️", callback_data=f"L:{page-1}"))
+    if page < pages - 1:
+        nav.append(types.InlineKeyboardButton("➡️", callback_data=f"L:{page+1}"))
+    if nav:
+        kb.row(*nav)
+    return kb
+
+
+HELP_TEXT = (
+    "<b>Быстро руками:</b>\n"
+    "• Напиши <b>номер маршрута</b>: <code>12</code> — закажу сразу\n"
+    f"• <code>12x3</code> — три подряд (максимум {MAX_BATCH})\n"
+    "• Или ищи текстом: <code>kg</code>, <code>pakistan</code>, <code>437</code>, "
+    "<code>437 1</code>, <code>+996</code>, <code>beeline</code>\n"
+    "• Если совпал один маршрут — закажу сразу, если несколько — дам кнопки\n\n"
+    f"{BTN_REPEAT} — ещё номер по последнему маршруту\n"
+    f"{BTN_RECENT} — последние маршруты одной кнопкой\n"
+    f"{BTN_ALL} — список с номерами\n"
+    f"{BTN_COUNTRIES} — выбор кнопками\n"
+    f"Под каждым номером: <b>➕ Ещё</b> — тот же оператор, новый номер."
+)
 
 
 # ---------- Handlers ----------
@@ -316,7 +468,8 @@ def cmd_start(message: types.Message):
         return deny(message)
     bot.send_message(
         message.chat.id,
-        "Личный SMS-бот.\nВыбери действие:",
+        "Личный SMS-бот.\nНапиши номер маршрута (<code>12</code>) или страну/оператора, "
+        "либо выбери кнопкой.",
         reply_markup=main_kb(),
     )
 
@@ -325,28 +478,48 @@ def cmd_start(message: types.Message):
 def cmd_help(message: types.Message):
     if not is_allowed(message.from_user.id):
         return deny(message)
-    bot.reply_to(
-        message,
-        "🌍 <b>Номер</b> — выбрать страну и заказать\n"
-        "📬 <b>Мои коды</b> — только те, куда SMS уже пришла\n"
-        "📋 <b>Ожидают</b> — текущая очередь (до 8 мин каждый)\n\n"
-        "Можно заказывать несколько номеров параллельно.",
-        reply_markup=main_kb(),
-    )
+    bot.send_message(message.chat.id, HELP_TEXT, reply_markup=main_kb())
 
 
-@bot.message_handler(func=lambda m: m.text == "🌍 Номер")
-def btn_number(message: types.Message):
+@bot.message_handler(func=lambda m: m.text == BTN_COUNTRIES)
+def btn_countries(message: types.Message):
     if not is_allowed(message.from_user.id):
         return deny(message)
-    bot.send_message(
-        message.chat.id,
-        "Выбери страну:",
-        reply_markup=countries_kb(0),
-    )
+    bot.send_message(message.chat.id, "Выбери страну:", reply_markup=countries_kb(0))
 
 
-@bot.message_handler(func=lambda m: m.text == "📬 Мои коды")
+@bot.message_handler(func=lambda m: m.text == BTN_ALL)
+def btn_all(message: types.Message):
+    if not is_allowed(message.from_user.id):
+        return deny(message)
+    bot.send_message(message.chat.id, all_text(0), reply_markup=all_kb(0))
+
+
+@bot.message_handler(func=lambda m: m.text == BTN_RECENT)
+def btn_recent(message: types.Message):
+    if not is_allowed(message.from_user.id):
+        return deny(message)
+    routes = recent_routes(message.from_user.id)
+    if not routes:
+        bot.send_message(message.chat.id, "Пока пусто. Закажи первый номер.", reply_markup=main_kb())
+        return
+    bot.send_message(message.chat.id, "Последние маршруты, тап — новый номер:",
+                     reply_markup=routes_kb(routes))
+
+
+@bot.message_handler(func=lambda m: m.text == BTN_REPEAT)
+def btn_repeat(message: types.Message):
+    if not is_allowed(message.from_user.id):
+        return deny(message)
+    routes = recent_routes(message.from_user.id)
+    if not routes:
+        bot.send_message(message.chat.id, "Пока нечего повторять. Напиши номер маршрута.",
+                         reply_markup=main_kb())
+        return
+    spawn_orders(message.from_user.id, message.chat.id, routes[0].id, 1)
+
+
+@bot.message_handler(func=lambda m: m.text == BTN_CODES)
 def btn_codes(message: types.Message):
     if not is_allowed(message.from_user.id):
         return deny(message)
@@ -354,7 +527,7 @@ def btn_codes(message: types.Message):
     bot.send_message(message.chat.id, format_received(orders), reply_markup=main_kb())
 
 
-@bot.message_handler(func=lambda m: m.text == "📋 Ожидают")
+@bot.message_handler(func=lambda m: m.text == BTN_WAIT)
 def btn_waiting(message: types.Message):
     if not is_allowed(message.from_user.id):
         return deny(message)
@@ -362,9 +535,31 @@ def btn_waiting(message: types.Message):
     bot.send_message(message.chat.id, format_waiting(orders), reply_markup=main_kb())
 
 
-@bot.message_handler(func=lambda m: m.text == "ℹ️ Помощь")
+@bot.message_handler(func=lambda m: m.text == BTN_HELP)
 def btn_help(message: types.Message):
     cmd_help(message)
+
+
+# Свободный текст: номер маршрута, "12x3" или поиск. Регистрируется ПОСЛЕ кнопок.
+@bot.message_handler(content_types=["text"],
+                     func=lambda m: bool(m.text) and not m.text.startswith("/") and m.text not in BUTTONS)
+def on_text(message: types.Message):
+    if not is_allowed(message.from_user.id):
+        return deny(message)
+    kind, val, qty = parse_query(message.text)
+    if kind == "id":
+        spawn_orders(message.from_user.id, message.chat.id, val, qty)
+        return
+    found = find_routes(val)
+    if not found:
+        bot.send_message(message.chat.id,
+                         "Ничего не нашёл. Попробуй номер, <code>kg</code>, <code>437</code> "
+                         f"или «{BTN_ALL}».")
+    elif len(found) == 1:
+        spawn_orders(message.from_user.id, message.chat.id, found[0].id, 1)
+    else:
+        bot.send_message(message.chat.id, f"Нашлось {len(found)}, выбери:",
+                         reply_markup=routes_kb(found[:30]))
 
 
 @bot.callback_query_handler(func=lambda c: True)
@@ -374,135 +569,137 @@ def on_callback(call: types.CallbackQuery):
 
     data = call.data or ""
     bot.answer_callback_query(call.id)
+    uid, chat_id = call.from_user.id, call.message.chat.id
 
     if data.startswith("p:"):
+        bot.edit_message_text("Выбери страну:", chat_id, call.message.message_id,
+                              reply_markup=countries_kb(int(data.split(":")[1])))
+        return
+
+    if data.startswith("L:"):
         page = int(data.split(":")[1])
-        bot.edit_message_text(
-            "Выбери страну:",
-            call.message.chat.id,
-            call.message.message_id,
-            reply_markup=countries_kb(page),
-        )
+        bot.edit_message_text(all_text(page), chat_id, call.message.message_id,
+                              reply_markup=all_kb(page))
         return
 
     if data.startswith("c:"):
         country = data[2:]
-        ops = [r for r in ROUTES if r[0] == country]
+        ops = [r for r in ROUTES if r.country == country]
         if len(ops) == 1:
-            order_number(call, ops[0])
-        else:
+            spawn_orders(uid, chat_id, ops[0].id, 1, edit_msg=call.message.message_id)
+        elif ops:
             bot.edit_message_text(
-                f"<b>{country}</b>\nВыбери оператора:",
-                call.message.chat.id,
-                call.message.message_id,
-                reply_markup=operators_kb(country),
-            )
+                f"<b>{flag(country)} {esc(country)}</b>\nВыбери оператора:",
+                chat_id, call.message.message_id, reply_markup=routes_kb(ops, back=True))
         return
 
-    if data.startswith("o:"):
-        parts = data.split(":")
-        country = parts[1]
-        idx = int(parts[2])
-        ops = [r for r in ROUTES if r[0] == country]
-        if 0 <= idx < len(ops):
-            order_number(call, ops[idx])
+    if data.startswith("r:"):
+        rid = int(data[2:])
+        if rid in BY_ID:
+            spawn_orders(uid, chat_id, rid, 1, edit_msg=call.message.message_id)
+        return
+
+    if data.startswith("again:"):
+        rid = int(data[6:])
+        if rid in BY_ID:
+            spawn_orders(uid, chat_id, rid, 1)
+        return
+
+    if data.startswith("x:"):
+        _, rid, n = data.split(":")
+        if int(rid) in BY_ID:
+            spawn_orders(uid, chat_id, int(rid), min(int(n), MAX_BATCH))
         return
 
     if data.startswith("check:"):
-        act_id = data[6:]
-        check_sms(call, act_id)
+        check_sms(call, data[6:])
         return
 
     if data.startswith("stop:"):
         act_id = data[5:]
-        stop_order(call.from_user.id, act_id)
+        rid = rid_of(uid, act_id)
+        stop_order(uid, act_id)
         try:
-            bot.edit_message_reply_markup(
-                call.message.chat.id,
-                call.message.message_id,
-                reply_markup=None,
-            )
+            bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
         except Exception:
             pass
-        bot.send_message(call.message.chat.id, f"Ожидание остановлено.\nID: <code>{act_id}</code>")
+        bot.send_message(chat_id, f"Ожидание остановлено.\nID: <code>{act_id}</code>",
+                         reply_markup=again_kb(rid) if rid else None)
         return
 
 
-def order_number(call: types.CallbackQuery, route: Tuple[str, str, str, str, str]):
-    country, ops, svc, code, ban = route
-    chat_id = call.message.chat.id
-    user_id = call.from_user.id
+# ---------- Ordering ----------
 
-    bot.edit_message_text(
-        f"⏳ Запрашиваю номер…\n{country} / {ops}\n<code>{svc}</code> · country={code}",
-        chat_id,
-        call.message.message_id,
-    )
+def spawn_orders(user_id: int, chat_id: int, rid: int, qty: int = 1, edit_msg: Optional[int] = None):
+    """Заказ идёт в отдельном потоке: POST может висеть до 90 с и не должен блокировать обработчики."""
+    threading.Thread(target=place_many, args=(user_id, chat_id, rid, qty, edit_msg), daemon=True).start()
+
+
+def place_many(user_id: int, chat_id: int, rid: int, qty: int, edit_msg: Optional[int]):
+    for i in range(qty):
+        ok = place_order(user_id, chat_id, BY_ID[rid], edit_msg if i == 0 else None)
+        if not ok:
+            break  # при ошибке остальные не заказываем и ничего не повторяем сами
+        if i < qty - 1:
+            time.sleep(1)
+
+
+def _show(chat_id: int, msg_id: Optional[int], text: str, kb=None) -> Optional[int]:
+    """Редактирует сообщение, если есть msg_id, иначе шлёт новое. Возвращает message_id."""
+    if msg_id:
+        m = bot.edit_message_text(text, chat_id, msg_id, reply_markup=kb)
+    else:
+        m = bot.send_message(chat_id, text, reply_markup=kb)
+    return getattr(m, "message_id", msg_id)
+
+
+def place_order(user_id: int, chat_id: int, r: Route, msg_id: Optional[int] = None) -> bool:
+    head = f"<b>#{r.id} {flag(r.country)} {esc(r.country)}</b> / {esc(r.op)}\n"
+    sub = f"<code>{esc(r.svc)}</code> · country={r.cc} · MCC {r.mcc}/{r.mnc}\n"
+    remember(user_id, r.id)
+
+    msg_id = _show(chat_id, msg_id, f"⏳ Запрашиваю номер…\n{head}{sub}")
 
     try:
-        status, data = api(
-            "POST",
-            "/v1/activations",
-            body={"service": svc, "country": str(code)},
-            timeout=POST_TIMEOUT,
-        )
+        status, data = api("POST", "/v1/activations",
+                           body={"service": r.svc, "country": str(r.cc)}, timeout=POST_TIMEOUT)
     except Exception as e:
-        bot.edit_message_text(
-            f"❌ Сетевая ошибка: {e}\n"
-            "Номер мог быть выдан. Не повторяй запрос автоматически.",
-            chat_id,
-            call.message.message_id,
-        )
+        _show(chat_id, msg_id,
+              f"❌ Сетевая ошибка: {esc(e)}\n{head}"
+              "Номер мог быть выдан. Не повторяй запрос автоматически.", again_kb(r.id))
         log.error("ORDER network error: %s", e)
-        return
+        return False
 
     if status != 200:
-        bot.edit_message_text(
-            f"❌ {error_text(status, data)}",
-            chat_id,
-            call.message.message_id,
-        )
+        _show(chat_id, msg_id, f"❌ {esc(error_text(status, data))}\n{head}", again_kb(r.id))
         log.warning("ORDER fail: %s", error_text(status, data))
-        return
+        return False
 
     act_id = data.get("activation_id", "")
     phone = data.get("phone_number", "")
+    note = f"<i>{esc(r.note)}</i>\n" if r.note else ""
 
     text = (
-        f"<b>{country}</b> / {ops}\n"
-        f"<code>{svc}</code> · country={code}\n"
+        f"{head}{sub}{note}"
         f"ID: <code>{act_id}</code>\n\n"
         f"<code>+{phone}</code>\n"
         f"<code>{phone}</code>\n\n"
         f"⏳ Ожидаю SMS (до 8 мин)…"
     )
-
-    msg = bot.edit_message_text(
-        text,
-        chat_id,
-        call.message.message_id,
-        reply_markup=order_kb(act_id),
-    )
+    msg_id = _show(chat_id, msg_id, text, order_kb(act_id, r.id))
 
     order = {
-        "act_id": act_id,
-        "phone": phone,
-        "country": country,
-        "ops": ops,
-        "svc": svc,
-        "started": time.time(),
-        "chat_id": chat_id,
-        "msg_id": getattr(msg, "message_id", call.message.message_id),
-        "stop": False,
-        "code": None,
-        "finished": False,
+        "act_id": act_id, "rid": r.id, "phone": phone,
+        "country": r.country, "ops": r.op, "svc": r.svc,
+        "started": time.time(), "chat_id": chat_id, "msg_id": msg_id,
+        "stop": False, "code": None, "finished": False,
     }
-
     with ACTIVE_LOCK:
         ACTIVE.setdefault(user_id, []).append(order)
 
     threading.Thread(target=wait_sms, args=(user_id, order), daemon=True).start()
-    log.info("ORDER ok user=%s phone=+%s id=%s", user_id, phone, act_id)
+    log.info("ORDER ok user=%s route=#%s phone=+%s id=%s", user_id, r.id, phone, act_id)
+    return True
 
 
 def check_sms(call: types.CallbackQuery, act_id: str):
@@ -520,12 +717,15 @@ def check_sms(call: types.CallbackQuery, act_id: str):
     code = data.get("sms_code")
 
     if st == "sms_received" and code:
-        mark_received(call.from_user.id, act_id, code)
+        uid = call.from_user.id
+        rid = rid_of(uid, act_id)
+        mark_received(uid, act_id, code)
         bot.send_message(
             call.message.chat.id,
-            f"✅ <b>КОД:</b> <code>{code}</code>\n"
+            f"✅ <b>КОД:</b> <code>{esc(code)}</code>\n"
             f"Номер: <code>+{data.get('phone_number', '')}</code>\n"
             f"ID: <code>{act_id}</code>",
+            reply_markup=again_kb(rid) if rid else None,
         )
     else:
         bot.answer_callback_query(call.id, f"Статус: {st}", show_alert=False)
@@ -555,6 +755,7 @@ def wait_sms(user_id: int, order: dict):
     phone = order["phone"]
     started = order["started"]
     chat_id = order["chat_id"]
+    kb = again_kb(order["rid"])
 
     poll = 5
     while time.time() - started < MAX_WAIT:
@@ -578,10 +779,11 @@ def wait_sms(user_id: int, order: dict):
             mark_received(user_id, act_id, code)
             bot.send_message(
                 chat_id,
-                f"✅ <b>КОД:</b> <code>{code}</code>\n"
+                f"✅ <b>КОД:</b> <code>{esc(code)}</code>\n"
                 f"Номер: <code>+{phone}</code>\n"
                 f"ID: <code>{act_id}</code>\n\n"
-                f"(сохранён в «Мои коды»)",
+                f"(сохранён в «{BTN_CODES}»)",
+                reply_markup=kb,
             )
             log.info("CODE received id=%s code=%s", act_id, code)
             return
@@ -590,17 +792,15 @@ def wait_sms(user_id: int, order: dict):
             stop_order(user_id, act_id)
             bot.send_message(
                 chat_id,
-                f"⚠️ Заказ завершён без кода (status={st})\nID: <code>{act_id}</code>",
+                f"⚠️ Заказ завершён без кода (status={esc(st)})\nID: <code>{act_id}</code>",
+                reply_markup=kb,
             )
             return
 
         poll = max(3, int(data.get("poll_after_seconds") or 5))
 
     stop_order(user_id, act_id)
-    bot.send_message(
-        chat_id,
-        f"⏰ Время ожидания вышло (8 мин)\nID: <code>{act_id}</code>",
-    )
+    bot.send_message(chat_id, f"⏰ Время ожидания вышло (8 мин)\nID: <code>{act_id}</code>", reply_markup=kb)
 
 
 # ---------------------------------------------------------------------------
